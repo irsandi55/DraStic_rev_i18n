@@ -28,8 +28,26 @@ jobs:
 
       - name: Build APK dengan apktool
         run: |
+          set +e
           mkdir -p build
-          java -jar apktool.jar b -o build/unsigned.apk universal
+          esc() { tail -n 25 "$1" | cut -c1-300 | awk '{printf "%s%%0A", $0}'; }
+          BT="$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)"
+
+          echo "== apktool dengan aapt2 bawaan =="
+          java -jar apktool.jar b -o build/unsigned.apk universal > build/apktool1.log 2>&1
+          rc=$?
+          if [ $rc -ne 0 ]; then
+            echo "gagal (rc=$rc), coba aapt2 dari SDK: $BT/aapt2"
+            java -jar apktool.jar b --aapt "$BT/aapt2" -o build/unsigned.apk universal > build/apktool2.log 2>&1
+            rc=$?
+            if [ $rc -ne 0 ]; then
+              echo "::error title=apktool gagal (aapt2 bawaan)::$(esc build/apktool1.log)"
+              echo "::error title=apktool gagal (aapt2 SDK)::$(esc build/apktool2.log)"
+              cat build/apktool1.log; echo ----------; cat build/apktool2.log
+              exit 1
+            fi
+          fi
+          ls -l build/unsigned.apk
 
       - name: Sisipkan dex memsearch
         run: bash memsearch/inject_dex.sh build/unsigned.apk memsearch/out/dex/classes.dex
