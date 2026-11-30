@@ -97,8 +97,9 @@ public final class MemSearchUi {
             public void run() {
                 int n = MemSearch.nativeCount();
                 int w = MemSearch.nativeWidth();
-                status.setText(n <= 0 ? "Belum ada hasil. Mulai dengan Scan baru."
-                        : "Hasil: " + n + (n > MAX_SHOW ? " (persempit hingga ≤ " + MAX_SHOW + " untuk melihat daftar)" : ""));
+                String head = n <= 0 ? "Belum ada hasil. Mulai dengan Scan baru."
+                        : "Hasil: " + n + (n > MAX_SHOW ? " (persempit hingga ≤ " + MAX_SHOW + " untuk melihat daftar)" : "");
+                status.setText(head + "\n" + MemSearch.nativeRegionInfo() + "\n" + MemSearch.nativeLastError());
                 results.removeAllViews();
                 if (n > 0 && n <= MAX_SHOW) {
                     int[] r = MemSearch.nativeResults(MAX_SHOW);
@@ -138,18 +139,22 @@ public final class MemSearchUi {
                 Integer v = unknown ? Integer.valueOf(0) : val();
                 if (v == null) return;
                 if (!manualRegion && !MemSearch.nativeAutoSelect()) {
-                    Toast.makeText(a, "Region RAM tidak ditemukan", Toast.LENGTH_LONG).show();
+                    Toast.makeText(a, "Region RAM tidak ditemukan: " + MemSearch.nativeLastError(),
+                            Toast.LENGTH_LONG).show();
+                    refresh.run();
                     return;
                 }
                 int n = MemSearch.nativeFirstScan(bits(), unknown, MemSearch.EQ, v.intValue());
-                if (n < 0) Toast.makeText(a, "Gagal membaca memori", Toast.LENGTH_LONG).show();
+                if (n < 0) Toast.makeText(a, "Gagal membaca memori: " + MemSearch.nativeLastError(),
+                        Toast.LENGTH_LONG).show();
                 refresh.run();
             }
             void next(int cmp, boolean needValue) {
                 int v = 0;
                 if (needValue) { Integer x = val(); if (x == null) return; v = x.intValue(); }
                 int n = MemSearch.nativeNextScan(cmp, v);
-                if (n < 0) Toast.makeText(a, "Mulai dengan Scan baru dulu", Toast.LENGTH_SHORT).show();
+                if (n < 0) Toast.makeText(a, "Scan gagal: " + MemSearch.nativeLastError(),
+                        Toast.LENGTH_LONG).show();
                 refresh.run();
             }
         }

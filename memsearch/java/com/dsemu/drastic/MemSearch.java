@@ -27,6 +27,8 @@ public final class MemSearch {
     public static native int nativeWidth();
     public static native int[] nativeResults(int max);
     public static native int[] nativeToCode(int addr, int value, int width);
+    public static native String nativeLastError();
+    public static native String nativeRegionInfo();
 
     /**
      * Tambah cheat Action Replay. Mengikuti CheatEditor bawaan DraStic:
