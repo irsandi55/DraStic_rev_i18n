@@ -20,6 +20,12 @@ jobs:
           distribution: temurin
           java-version: '17'
 
+      - name: Uji inti pencarian memori (Linux)
+        continue-on-error: true
+        run: |
+          g++ -std=c++17 -O1 memsearch/test/test_core.cpp -o /tmp/test_core && /tmp/test_core
+          g++ -std=c++17 -O1 memsearch/test/test_native.cpp -o /tmp/test_native -lpthread && /tmp/test_native
+
       - name: Bangun libmemsearch.so + dex Java
         run: bash memsearch/build_overlay.sh
 

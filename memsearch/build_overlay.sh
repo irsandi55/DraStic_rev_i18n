@@ -1,9 +1,21 @@
 #!/bin/bash
 # Bangun library native (libmemsearch.so) -> universal/lib/<abi>/ dan kompilasi Java -> out/dex/classes.dex
+# Setiap tahap yang gagal menulis ringkasan error ke anotasi GitHub Actions (::error).
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 M="$ROOT/memsearch"; OUT="$M/out"
 rm -rf "$OUT"; mkdir -p "$OUT"
+
+run() {  # run <judul> <perintah...>
+  local title="$1"; shift
+  local log="$OUT/step.log"
+  if "$@" > "$log" 2>&1; then cat "$log"; return 0; fi
+  cat "$log"
+  local msg
+  msg="$( { grep -E 'error|Error|undefined|cannot' "$log" | head -n 10; echo '---'; tail -n 6 "$log"; } | cut -c1-300 | awk '{printf "%s%%0A", $0}')"
+  echo "::error title=${title}::${msg}"
+  exit 1
+}
 
 NDK="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}}"
 SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
@@ -14,11 +26,11 @@ built=0
 for abi in arm64-v8a armeabi-v7a x86_64 x86; do
   [ -d "$ROOT/universal/lib/$abi" ] || continue
   echo "=== native: $abi ==="
-  cmake -S "$M/jni" -B "$OUT/$abi" \
+  run "cmake configure $abi" cmake -S "$M/jni" -B "$OUT/$abi" \
     -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
     -DANDROID_ABI="$abi" -DANDROID_PLATFORM=android-21 -DANDROID_STL=c++_static \
     -DCMAKE_BUILD_TYPE=Release -DCMAKE_SHARED_LINKER_FLAGS="-Wl,-z,max-page-size=16384"
-  cmake --build "$OUT/$abi" -j
+  run "kompilasi native $abi" cmake --build "$OUT/$abi" -j
   cp "$OUT/$abi/libmemsearch.so" "$ROOT/universal/lib/$abi/"
   built=$((built+1))
 done
@@ -30,9 +42,9 @@ echo "build-tools: $BT"; echo "android.jar: $AJ"
 
 echo "=== java ==="
 mkdir -p "$OUT/stubs" "$OUT/classes" "$OUT/dex"
-javac -encoding UTF-8 --release 8 -cp "$AJ" -d "$OUT/stubs" $(find "$M/stubs" -name '*.java')
-javac -encoding UTF-8 --release 8 -cp "$AJ:$OUT/stubs" -d "$OUT/classes" $(find "$M/java" -name '*.java')
+run "javac stub" javac -encoding UTF-8 --release 8 -cp "$AJ" -d "$OUT/stubs" $(find "$M/stubs" -name '*.java')
+run "javac memsearch" javac -encoding UTF-8 --release 8 -cp "$AJ:$OUT/stubs" -d "$OUT/classes" $(find "$M/java" -name '*.java')
 echo "=== d8 ==="
-"$BT/d8" --release --min-api 21 --lib "$AJ" --classpath "$OUT/stubs" \
+run "d8" "$BT/d8" --release --min-api 21 --lib "$AJ" --classpath "$OUT/stubs" \
   --output "$OUT/dex" $(find "$OUT/classes" -name '*.class')
 ls -l "$OUT/dex"
