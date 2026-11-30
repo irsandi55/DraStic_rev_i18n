@@ -26,19 +26,23 @@ jobs:
       - name: Patch smali (pasang tombol MEM)
         run: python3 memsearch/patch_smali.py universal
 
+      - name: Bersihkan string duplikat (aapt2 menolaknya)
+        run: python3 memsearch/fix_dup_strings.py universal
+
       - name: Build APK dengan apktool
         run: |
           set +e
           mkdir -p build
           esc() { tail -n 25 "$1" | cut -c1-300 | awk '{printf "%s%%0A", $0}'; }
-          BT="$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)"
 
           echo "== apktool dengan aapt2 bawaan =="
           java -jar apktool.jar b -o build/unsigned.apk universal > build/apktool1.log 2>&1
           rc=$?
           if [ $rc -ne 0 ]; then
+            BT="$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)"
+            cp "$BT/aapt2" /tmp/aapt2 && chmod +x /tmp/aapt2
             echo "gagal (rc=$rc), coba aapt2 dari SDK: $BT/aapt2"
-            java -jar apktool.jar b --aapt "$BT/aapt2" -o build/unsigned.apk universal > build/apktool2.log 2>&1
+            java -jar apktool.jar b --aapt /tmp/aapt2 -o build/unsigned.apk universal > build/apktool2.log 2>&1
             rc=$?
             if [ $rc -ne 0 ]; then
               echo "::error title=apktool gagal (aapt2 bawaan)::$(esc build/apktool1.log)"
