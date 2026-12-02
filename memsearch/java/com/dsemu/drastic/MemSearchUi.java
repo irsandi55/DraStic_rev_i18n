@@ -30,10 +30,10 @@ import java.util.Locale;
 public final class MemSearchUi {
     private static final int BTN_ID = 0x6d730001;
     private static final int PAGE = 50;
-    private static boolean manualRegion = false;
     private static boolean paused = false;
-    /** Daftar tersimpan: {alamat, tipe}. Bertahan selama aplikasi berjalan. */
-    private static final ArrayList<int[]> saved = new ArrayList<int[]>();
+    private static volatile boolean scanBusy = false;
+    /** Daftar tersimpan: {alamat proses, tipe}. Bertahan selama aplikasi berjalan. */
+    private static final ArrayList<long[]> saved = new ArrayList<long[]>();
 
     private MemSearchUi() {}
 
@@ -95,6 +95,10 @@ public final class MemSearchUi {
         return t;
     }
 
+    private static String shortType(int type) {
+        return (type >= 0 && type < MemSearch.TYPE_SHORT.length) ? MemSearch.TYPE_SHORT[type] : "?";
+    }
+
     private static final class Q { int op; long ai, bi; double af, bf; }
 
     private static final int A_FIRST = 1, A_UNKNOWN = 2, A_EQ = 3, A_NE = 4, A_GT = 5, A_LT = 6,
@@ -113,7 +117,9 @@ public final class MemSearchUi {
         EditText value, memAddr;
         Spinner typeSp;
         CheckBox hex;
-        int curTab = 0, page = 0, memCur = 0x02000000;
+        int curTab = 0, page = 0;
+        long memCur = 0;
+        volatile int scanResult = 0;
 
         Panel(Activity a) { this.a = a; }
 
@@ -209,7 +215,7 @@ public final class MemSearchUi {
             addButtons(a, tabSearch, btn(a, "Berubah", c(A_CHG)), btn(a, "Tetap", c(A_SAME)),
                     btn(a, "Naik", c(A_INC)), btn(a, "Turun", c(A_DEC)));
             addButtons(a, tabSearch, btn(a, "Naik sebesar", c(A_INCBY)), btn(a, "Turun sebesar", c(A_DECBY)));
-            addButtons(a, tabSearch, btn(a, "Reset", c(A_RESET)), btn(a, "Region\u2026", c(A_REGION)));
+            addButtons(a, tabSearch, btn(a, "Reset", c(A_RESET)), btn(a, "Ruang pencarian\u2026", c(A_REGION)));
 
             results = vbox();
             tabSearch.addView(results);
@@ -232,7 +238,7 @@ public final class MemSearchUi {
             LinearLayout row = new LinearLayout(a);
             row.setOrientation(LinearLayout.HORIZONTAL);
             memAddr = new EditText(a);
-            memAddr.setHint("Alamat (hex)");
+            memAddr.setHint("Alamat NDS atau proses (hex)");
             memAddr.setSingleLine(true);
             memAddr.setText("02000000");
             row.addView(memAddr, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
@@ -261,6 +267,11 @@ public final class MemSearchUi {
 
         // ------------------------------------------------------------ aksi tombol
         void act(int id) {
+            if (scanBusy && id != A_TAB0 && id != A_TAB1 && id != A_TAB2 && id != A_MEM_OPEN
+                    && id != A_MEM_PREV && id != A_MEM_NEXT && id != A_LIST_REFRESH) {
+                toast("Masih memindai, tunggu sebentar");
+                return;
+            }
             switch (id) {
                 case A_TAB0: showTab(0); break;
                 case A_TAB1: showTab(1); break;
@@ -287,8 +298,8 @@ public final class MemSearchUi {
                 case A_LIST_UNFREEZE: MemSearch.nativeFreezeClear(); renderList(); break;
                 case A_LIST_CLEAR: MemSearch.nativeFreezeClear(); saved.clear(); renderList(); break;
                 case A_MEM_OPEN: memOpen(); break;
-                case A_MEM_PREV: memCur -= 256; memAddr.setText(String.format(Locale.US, "%08X", memCur)); renderMem(); break;
-                case A_MEM_NEXT: memCur += 256; memAddr.setText(String.format(Locale.US, "%08X", memCur)); renderMem(); break;
+                case A_MEM_PREV: memCur -= 256; memAddr.setText(Long.toHexString(memCur).toUpperCase(Locale.US)); renderMem(); break;
+                case A_MEM_NEXT: memCur += 256; memAddr.setText(Long.toHexString(memCur).toUpperCase(Locale.US)); renderMem(); break;
                 default: break;
             }
         }
@@ -354,27 +365,49 @@ public final class MemSearchUi {
             return MemSearch.encode(type, parseLong(s), 0);
         }
 
-        void first(boolean unknown) {
+        /** Jalankan pemindaian di thread terpisah supaya UI tidak hang pada memori besar. */
+        void runScan(final Runnable job) {
+            if (scanBusy) { toast("Masih memindai, tunggu sebentar"); return; }
+            scanBusy = true;
+            status.setText("Memindai\u2026 (bisa beberapa detik untuk memori besar)");
+            results.removeAllViews();
+            pageInfo.setText("");
+            new Thread(new Runnable() {
+                public void run() {
+                    try { job.run(); } catch (Throwable t) { scanResult = -1; }
+                    a.runOnUiThread(new Runnable() {
+                        public void run() {
+                            scanBusy = false;
+                            if (scanResult < 0) toast(err());
+                            if (dlg != null && dlg.isShowing()) renderSearch();
+                        }
+                    });
+                }
+            }).start();
+        }
+
+        void first(final boolean unknown) {
             int type = typeSp.getSelectedItemPosition();
+            if (type == MemSearch.T_AUTO_INT && !hex.isChecked() && value.getText().toString().indexOf('.') >= 0)
+                type = MemSearch.T_AUTO_FLT;   // Auto + titik desimal => Float/Double
+            final int ftype = type;
             Q q = new Q();
             q.op = MemSearch.EQ;
             if (!unknown) {
-                q = parse(type, MemSearch.EQ);
+                q = parse(ftype, MemSearch.EQ);
                 if (q == null) return;
             }
-            if (!manualRegion && !MemSearch.nativeEnsureRegion()) {
-                toast("Region RAM tidak ditemukan: " + err());
-                renderSearch();
-                return;
-            }
+            final Q fq = q;
             page = 0;
-            int n = MemSearch.nativeScan(true, type, unknown, q.op, q.ai, q.af, q.bi, q.bf);
-            if (n < 0) toast("Gagal membaca memori: " + err());
-            renderSearch();
+            runScan(new Runnable() {
+                public void run() {
+                    scanResult = MemSearch.nativeScan(true, ftype, unknown, fq.op, fq.ai, fq.af, fq.bi, fq.bf);
+                }
+            });
         }
 
         void next(int op, boolean needValue) {
-            int type = MemSearch.nativeType();
+            final int type = MemSearch.nativeType();
             if (type < 0) { toast("Mulai dengan Cari baru dulu"); return; }
             Q q = new Q();
             q.op = op;
@@ -382,22 +415,26 @@ public final class MemSearchUi {
                 q = parse(type, op);
                 if (q == null) return;
             }
-            int n = MemSearch.nativeScan(false, type, false, q.op, q.ai, q.af, q.bi, q.bf);
-            if (n < 0) toast("Scan gagal: " + err());
+            final Q fq = q;
             page = 0;
-            renderSearch();
+            runScan(new Runnable() {
+                public void run() {
+                    scanResult = MemSearch.nativeScan(false, type, false, fq.op, fq.ai, fq.af, fq.bi, fq.bf);
+                }
+            });
         }
 
         void renderSearch() {
+            if (scanBusy) { status.setText("Memindai\u2026"); return; }
             int n = MemSearch.nativeCount();
-            final int type = MemSearch.nativeType();
+            int type = MemSearch.nativeType();
             boolean fuzzy = MemSearch.nativeIsFuzzy();
             String head;
             if (type < 0) head = "Belum ada pencarian.";
-            else if (fuzzy) head = "Kandidat: " + n + " [" + MemSearch.TYPE_SHORT[type]
+            else if (fuzzy) head = "Kandidat: " + n + " [" + shortType(type)
                     + "] (nilai awal tersimpan \u2014 persempit dengan Berubah/Naik/Turun/Tetap)";
-            else head = "Hasil: " + n + " [" + MemSearch.TYPE_SHORT[type] + "]";
-            status.setText(head + "\n" + MemSearch.nativeRegionInfo() + "\n" + err());
+            else head = "Hasil: " + n + " [" + shortType(type) + "]";
+            status.setText(head + "\n" + MemSearch.nativeSpaceInfo() + "\n" + err());
             results.removeAllViews();
             pageInfo.setText("");
             if (type < 0 || fuzzy || n <= 0) return;
@@ -407,15 +444,16 @@ public final class MemSearchUi {
             if (page < 0) page = 0;
             pageInfo.setText("Hal " + (page + 1) + "/" + pages + "  (ketuk alamat untuk aksi)");
             long[] r = MemSearch.nativeResults(page * PAGE, PAGE);
-            for (int i = 0; i + 1 < r.length; i += 2) {
-                final int addr = (int) r[i];
-                byte[] live = MemSearch.nativeRead(addr, MemSearch.width(type));
-                String v = (live != null) ? MemSearch.format(type, live)
-                        : MemSearch.format(type, MemSearch.rawToBytes(type, r[i + 1]));
-                TextView t = rowView(a, String.format(Locale.US, "%08X   %s%s", addr, v,
-                        MemSearch.nativeIsFrozen(addr) ? "   [BEKU]" : ""));
+            for (int i = 0; i + 2 < r.length; i += 3) {
+                final long addr = r[i];
+                final int ht = (int) r[i + 2];
+                byte[] live = MemSearch.nativeRead(addr, MemSearch.width(ht));
+                String v = (live != null) ? MemSearch.format(ht, live)
+                        : MemSearch.format(ht, MemSearch.rawToBytes(ht, r[i + 1]));
+                TextView t = rowView(a, MemSearch.addrText(addr) + "  " + shortType(ht) + "  " + v
+                        + (MemSearch.nativeIsFrozen(addr) ? "   [BEKU]" : ""));
                 t.setOnClickListener(new View.OnClickListener() {
-                    public void onClick(View x) { itemMenu(addr, type, false); }
+                    public void onClick(View x) { itemMenu(addr, ht, false); }
                 });
                 results.addView(t);
             }
@@ -426,7 +464,7 @@ public final class MemSearchUi {
             if (type < 0 || MemSearch.nativeIsFuzzy()) { toast("Persempit hasil dulu"); return; }
             long[] r = MemSearch.nativeResults(0, 200);
             int added = 0;
-            for (int i = 0; i + 1 < r.length; i += 2) if (addSaved((int) r[i], type)) added++;
+            for (int i = 0; i + 2 < r.length; i += 3) if (addSaved(r[i], (int) r[i + 2])) added++;
             toast(added + " alamat ditambahkan ke Daftar");
         }
 
@@ -443,11 +481,13 @@ public final class MemSearchUi {
                     .setPositiveButton("Tulis", new DialogInterface.OnClickListener() {
                         public void onClick(DialogInterface d, int w) {
                             try {
-                                byte[] data = toBytes(type, v.getText().toString().trim());
+                                String s = v.getText().toString().trim();
                                 long[] r = MemSearch.nativeResults(0, n);
                                 int ok = 0;
-                                for (int i = 0; i + 1 < r.length; i += 2) {
-                                    int addr = (int) r[i];
+                                for (int i = 0; i + 2 < r.length; i += 3) {
+                                    int ht = (int) r[i + 2];
+                                    byte[] data = toBytes(ht, s);
+                                    long addr = r[i];
                                     if (MemSearch.nativeWrite(addr, data)) ok++;
                                     if (MemSearch.nativeIsFrozen(addr)) MemSearch.nativeFreeze(addr, data, true);
                                 }
@@ -463,7 +503,7 @@ public final class MemSearchUi {
         }
 
         // ------------------------------------------------------------ aksi per alamat
-        void itemMenu(final int addr, final int type, final boolean fromList) {
+        void itemMenu(final long addr, final int type, final boolean fromList) {
             boolean frozen = MemSearch.nativeIsFrozen(addr);
             String[] items = {
                     "Ubah nilai",
@@ -472,7 +512,7 @@ public final class MemSearchUi {
                     "Jadikan cheat DraStic",
                     fromList ? "Hapus dari daftar" : "Simpan ke daftar" };
             new AlertDialog.Builder(a)
-                    .setTitle(String.format(Locale.US, "%08X (%s)", addr, MemSearch.TYPE_SHORT[type]))
+                    .setTitle(MemSearch.addrText(addr) + " (" + shortType(type) + ")")
                     .setItems(items, new DialogInterface.OnClickListener() {
                         public void onClick(DialogInterface d, int which) {
                             switch (which) {
@@ -491,28 +531,28 @@ public final class MemSearchUi {
                     .show();
         }
 
-        boolean addSaved(int addr, int type) {
-            for (int[] s : saved) if (s[0] == addr && s[1] == type) return false;
-            saved.add(new int[] { addr, type });
+        boolean addSaved(long addr, int type) {
+            for (long[] s : saved) if (s[0] == addr && s[1] == type) return false;
+            saved.add(new long[] { addr, type });
             return true;
         }
 
-        void removeSaved(int addr, int type) {
+        void removeSaved(long addr, int type) {
             for (int i = 0; i < saved.size(); i++) {
-                int[] s = saved.get(i);
+                long[] s = saved.get(i);
                 if (s[0] == addr && s[1] == type) { saved.remove(i); break; }
             }
             MemSearch.nativeFreeze(addr, null, false);
             refreshCurrent();
         }
 
-        void editValue(final int addr, final int type) {
+        void editValue(final long addr, final int type) {
             final EditText v = new EditText(a);
             v.setSingleLine(true);
             byte[] cur = MemSearch.nativeRead(addr, MemSearch.width(type));
             if (cur != null) v.setText(MemSearch.format(type, cur));
             new AlertDialog.Builder(a)
-                    .setTitle(String.format(Locale.US, "Ubah %08X (%s)", addr, MemSearch.TYPE_SHORT[type]))
+                    .setTitle("Ubah " + MemSearch.addrText(addr) + " (" + shortType(type) + ")")
                     .setView(v)
                     .setPositiveButton("Tulis", new DialogInterface.OnClickListener() {
                         public void onClick(DialogInterface d, int w) {
@@ -520,7 +560,7 @@ public final class MemSearchUi {
                                 byte[] data = toBytes(type, v.getText().toString().trim());
                                 boolean ok = MemSearch.nativeWrite(addr, data);
                                 if (ok && MemSearch.nativeIsFrozen(addr)) MemSearch.nativeFreeze(addr, data, true);
-                                toast(ok ? "Nilai ditulis" : "Gagal menulis memori");
+                                toast(ok ? "Nilai ditulis" : "Gagal menulis memori: " + err());
                                 refreshCurrent();
                             } catch (Exception e) {
                                 toast("Nilai tidak valid");
@@ -531,7 +571,7 @@ public final class MemSearchUi {
                     .show();
         }
 
-        void toggleFreeze(int addr, int type) {
+        void toggleFreeze(long addr, int type) {
             if (MemSearch.nativeIsFrozen(addr)) {
                 MemSearch.nativeFreeze(addr, null, false);
                 toast("Beku dilepas");
@@ -539,24 +579,30 @@ public final class MemSearchUi {
                 byte[] cur = MemSearch.nativeRead(addr, MemSearch.width(type));
                 if (cur == null) { toast("Gagal membaca nilai"); return; }
                 MemSearch.nativeFreeze(addr, cur, true);
-                toast("Dibekukan di " + MemSearch.format(type, cur));
+                toast(MemSearch.nativeIsFrozen(addr) ? "Dibekukan di " + MemSearch.format(type, cur)
+                        : "Gagal membekukan (alamat di luar ruang pencarian)");
             }
             refreshCurrent();
         }
 
-        void addCheat(final int addr, int type) {
+        void addCheat(final long addr, int type) {
+            final int nds = MemSearch.nativeToNds(addr);
+            if (nds < 0) {
+                toast("Alamat ini bukan di RAM NDS yang terdeteksi, jadi tidak bisa jadi cheat DraStic. Pakai Bekukan.");
+                return;
+            }
             final byte[] cur = MemSearch.nativeRead(addr, MemSearch.width(type));
             if (cur == null) { toast("Gagal membaca nilai"); return; }
             final EditText name = new EditText(a);
             name.setSingleLine(true);
-            name.setText(String.format(Locale.US, "Mem %08X", addr));
+            name.setText(String.format(Locale.US, "Mem %08X", nds));
             new AlertDialog.Builder(a)
                     .setTitle("Jadikan cheat DraStic")
                     .setMessage("Nilai saat ini (" + MemSearch.format(type, cur) + ") akan dikunci oleh cheat.")
                     .setView(name)
                     .setPositiveButton("Tambah", new DialogInterface.OnClickListener() {
                         public void onClick(DialogInterface d, int w) {
-                            int rc = MemSearch.addAsCheat(a, name.getText().toString(), addr, cur);
+                            int rc = MemSearch.addAsCheat(a, name.getText().toString(), nds, cur);
                             toast(rc == 0 ? "Cheat ditambahkan" : "Gagal menambah cheat (kode " + rc + ")");
                         }
                     })
@@ -564,9 +610,11 @@ public final class MemSearchUi {
                     .show();
         }
 
-        void viewMem(int addr) {
-            memCur = addr & ~0xF;
-            memAddr.setText(String.format(Locale.US, "%08X", memCur));
+        void viewMem(long addr) {
+            memCur = addr & ~0xFL;
+            int nds = MemSearch.nativeToNds(memCur);
+            memAddr.setText(nds >= 0 ? String.format(Locale.US, "%08X", nds)
+                    : Long.toHexString(memCur).toUpperCase(Locale.US));
             showTab(2);
         }
 
@@ -577,12 +625,13 @@ public final class MemSearchUi {
                 listRows.addView(rowView(a, "Daftar kosong. Simpan alamat dari hasil pencarian."));
                 return;
             }
-            for (final int[] it : new ArrayList<int[]>(saved)) {
-                final int addr = it[0], type = it[1];
+            for (final long[] it : new ArrayList<long[]>(saved)) {
+                final long addr = it[0];
+                final int type = (int) it[1];
                 byte[] live = MemSearch.nativeRead(addr, MemSearch.width(type));
-                TextView t = rowView(a, String.format(Locale.US, "%08X  %-4s %s%s", addr,
-                        MemSearch.TYPE_SHORT[type], live != null ? MemSearch.format(type, live) : "?",
-                        MemSearch.nativeIsFrozen(addr) ? "  [BEKU]" : ""));
+                TextView t = rowView(a, MemSearch.addrText(addr) + "  " + shortType(type) + "  "
+                        + (live != null ? MemSearch.format(type, live) : "?")
+                        + (MemSearch.nativeIsFrozen(addr) ? "  [BEKU]" : ""));
                 t.setOnClickListener(new View.OnClickListener() {
                     public void onClick(View x) { itemMenu(addr, type, true); }
                 });
@@ -595,7 +644,14 @@ public final class MemSearchUi {
             try {
                 String s = memAddr.getText().toString().trim();
                 if (s.startsWith("0x") || s.startsWith("0X")) s = s.substring(2);
-                memCur = (int) Long.parseLong(s, 16);
+                long v = new BigInteger(s, 16).longValue();
+                if (v >= 0 && v < 0x10000000L) {   // alamat NDS
+                    long p = MemSearch.nativeFromNds((int) v);
+                    if (p == 0) { toast("Alamat NDS di luar RAM yang terdeteksi. Lakukan pencarian dulu atau pakai alamat proses."); return; }
+                    memCur = p;
+                } else {
+                    memCur = v;
+                }
                 renderMem();
             } catch (Exception e) {
                 toast("Alamat hex tidak valid");
@@ -603,15 +659,19 @@ public final class MemSearchUi {
         }
 
         void renderMem() {
-            byte[] d = MemSearch.nativeRead(memCur, 256);
+            if (memCur == 0) {
+                long p = MemSearch.nativeFromNds(0x02000000);
+                if (p != 0) memCur = p;
+            }
+            byte[] d = (memCur != 0) ? MemSearch.nativeRead(memCur, 256) : null;
             if (d == null) {
-                memDump.setText("Tidak bisa membaca " + String.format(Locale.US, "%08X", memCur)
-                        + " (di luar region?)\n" + MemSearch.nativeRegionInfo() + "\n" + err());
+                memDump.setText("Tidak bisa membaca alamat ini.\n" + MemSearch.nativeSpaceInfo() + "\n" + err()
+                        + "\n(Lakukan pencarian dulu agar RAM NDS terdeteksi.)");
                 return;
             }
             StringBuilder sb = new StringBuilder();
             for (int row = 0; row < 32; row++) {
-                sb.append(String.format(Locale.US, "%08X: ", memCur + row * 8));
+                sb.append(MemSearch.addrText(memCur + row * 8)).append(": ");
                 StringBuilder asc = new StringBuilder();
                 for (int c = 0; c < 8; c++) {
                     int bv = d[row * 8 + c] & 0xFF;
@@ -623,35 +683,36 @@ public final class MemSearchUi {
             memDump.setText(sb.toString());
         }
 
-        // ------------------------------------------------------------ region
+        // ------------------------------------------------------------ ruang pencarian
         void regionDialog() {
             String raw = MemSearch.nativeListRegions();
             final ArrayList<long[]> regs = new ArrayList<long[]>();
             final ArrayList<String> labels = new ArrayList<String>();
-            labels.add("Deteksi otomatis ulang (header ROM)");
-            regs.add(null);
+            labels.add("Otomatis: RAM NDS dari header ROM; jika gagal, pindai semua memori");
+            labels.add("RAM NDS saja (header, lalu tebakan)");
+            labels.add("Semua memori (lebih lambat, seperti GameGuardian)");
+            regs.add(null); regs.add(null); regs.add(null);
             for (String line : raw.split("\n")) {
                 line = line.trim();
                 if (line.length() == 0) continue;
-                String[] p = line.split(" ");
+                String[] p = line.split(" ", 3);
                 try {
                     long s = Long.parseLong(p[0], 16), z = Long.parseLong(p[1], 16);
                     regs.add(new long[] { s, z });
-                    labels.add(String.format(Locale.US, "%X  (%d KiB) \u2014 anggap awal RAM NDS", s, z / 1024));
+                    labels.add(String.format(Locale.US, "Manual: %X (%d KiB) %s", s, z / 1024, p.length > 2 ? p[2] : ""));
                 } catch (Exception ignored) { }
             }
             new AlertDialog.Builder(a)
-                    .setTitle("Region RAM NDS")
+                    .setTitle("Ruang pencarian")
                     .setItems(labels.toArray(new String[0]), new DialogInterface.OnClickListener() {
                         public void onClick(DialogInterface dlg2, int which) {
-                            if (which == 0) {
-                                manualRegion = false;
-                                boolean ok = MemSearch.nativeAutoSelect();
-                                toast((ok ? "OK: " : "Gagal: ") + err());
+                            if (which <= 2) {
+                                MemSearch.nativeSetMode(which);
+                                toast("Dipilih: " + (which == 0 ? "otomatis" : which == 1 ? "RAM NDS saja" : "semua memori")
+                                        + ". Berlaku pada Cari baru berikutnya.");
                             } else {
                                 long[] r = regs.get(which);
-                                MemSearch.nativeSelectRegion(r[0], Math.min(r[1], 0x400000L), 0x02000000L);
-                                manualRegion = true;
+                                MemSearch.nativeSelectRegion(r[0], r[1]);
                             }
                             renderSearch();
                         }
